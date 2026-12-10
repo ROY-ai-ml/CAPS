@@ -58,6 +58,7 @@ class RepairRecord:
     repair_strategy: str
     confidence: float
     needs_replan: bool
+    patch_summary: Optional[str] = None
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
@@ -95,6 +96,7 @@ class TaskContext:
     repeated_error_counts: Dict[str, int] = field(default_factory=dict)
     consecutive_identical_errors: int = 0
     last_error_signature: Optional[str] = None
+    recovery_memory: Optional[Any] = None
 
     # Timing & limits
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -205,4 +207,7 @@ class TaskContext:
             "artifacts_count": len(self.artifacts),
             "artifacts": self.artifacts,
             "repeated_failures_detected": self.is_repeated_failure(),
+            "recovery_cache_summary": (
+                self.recovery_memory.get_summary_snapshot() if self.recovery_memory else None
+            ),
         }

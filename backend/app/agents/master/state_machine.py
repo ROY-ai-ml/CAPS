@@ -88,6 +88,7 @@ class TaskStateMachine:
         },
         TaskState.REPAIRING: {
             TaskState.RETRYING,
+            TaskState.REPLANNING,
             TaskState.FAILED,
             TaskState.CANCELLED,
         },
