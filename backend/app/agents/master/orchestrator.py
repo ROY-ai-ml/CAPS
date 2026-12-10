@@ -65,10 +65,13 @@ class MasterAgentOrchestrator:
         self.coder = CodingAgent()
         self.security = SecurityPolicyEngine(network_policy=self.network_policy)
         self.executor = ExecutionEngine()
-        self.recovery = RecoveryAgent()
+        self.recovery = RecoveryAgent(network_policy=self.network_policy)
         self.validator = TaskValidationAgent()
 
         self._cancelled = False
+        self._latest_code_version_id: Optional[str] = None
+        self._latest_execution_id: Optional[str] = None
+        self._latest_error_id: Optional[str] = None
 
     async def cancel(self, reason: str = "User cancellation requested"):
         """Human override to cancel execution from any active state."""
@@ -195,7 +198,7 @@ class MasterAgentOrchestrator:
                 modification_reason="Initial generation from plan",
             )
             if self.repo:
-                await self.repo.record_code_version(
+                cv_model = await self.repo.record_code_version(
                     task_id=self.task_id,
                     version=cv.version,
                     version_tag=cv.version_tag,
@@ -207,6 +210,7 @@ class MasterAgentOrchestrator:
                     modification_reason=cv.modification_reason,
                     diff_from_parent=cv.diff_from_parent,
                 )
+                self._latest_code_version_id = cv_model.id
 
             await self._record_and_publish(
                 EventType.CODE_GENERATED,
@@ -295,18 +299,17 @@ class MasterAgentOrchestrator:
                         timeout=True,
                     )
                     self.context.record_execution(exec_rec)
-                    self.context.record_error(
-                        ErrorRecord(
-                            attempt=self.context.current_attempt,
-                            error_type=ErrorType.TIMEOUT,
-                            error_message=raw_exec.get("stderr", "Execution timed out"),
-                            traceback_clean=raw_exec.get("stderr", "Execution timed out"),
-                        )
+                    err_rec = ErrorRecord(
+                        attempt=self.context.current_attempt,
+                        error_type=ErrorType.TIMEOUT,
+                        error_message=raw_exec.get("stderr", "Execution timed out"),
+                        traceback_clean=raw_exec.get("stderr", "Execution timed out"),
                     )
+                    self.context.record_error(err_rec)
                     if self.repo:
-                        await self.repo.record_execution(
+                        exec_model = await self.repo.record_execution(
                             task_id=self.task_id,
-                            code_version_id=None,
+                            code_version_id=self._latest_code_version_id,
                             attempt=self.context.current_attempt,
                             exit_code=raw_exec.get("exit_code", 124),
                             stdout=raw_exec.get("stdout", ""),
@@ -317,14 +320,35 @@ class MasterAgentOrchestrator:
                             oom_killed=False,
                             timeout=True,
                         )
+                        self._latest_execution_id = exec_model.id
+                        err_model = await self.repo.record_error(
+                            task_id=self.task_id,
+                            execution_id=self._latest_execution_id,
+                            attempt=self.context.current_attempt,
+                            error_type=err_rec.error_type.value,
+                            error_message=err_rec.error_message,
+                            traceback_clean=err_rec.traceback_clean,
+                            failing_line=err_rec.failing_line,
+                        )
+                        self._latest_error_id = err_model.id
 
                     # First-class Master Timeout Decision:
                     if self.context.current_attempt < self.max_retries:
                         logger.info("Master decides: Optimize algorithm to resolve timeout")
                         self._transition(TaskState.REPAIRING, reason="Master requests optimization for timeout")
-                        # Stage repair
+                        await self._record_and_publish(EventType.RECOVERY_STARTED, {"error_type": ErrorType.TIMEOUT.value}, AgentType.RECOVERY.value)
                         recovery_decision = await self.recovery.diagnose_and_repair(self.context)
-                        self._stage_repair(recovery_decision)
+                        await self._record_and_publish_repair(recovery_decision)
+                        if recovery_decision.needs_replan:
+                            latest_code = self.context.get_latest_code()
+                            await self._handle_replan(
+                                reason="Recovery Agent requested strategy replan after timeout",
+                                note=recovery_decision.format_for_next_agent(
+                                    failing_code=latest_code.source_code if latest_code else ""
+                                ),
+                            )
+                            continue
+                        await self._stage_repair(recovery_decision)
                         continue
                     else:
                         logger.warning("Repeated timeout exceeded maximum retries. Halting task.")
@@ -357,9 +381,9 @@ class MasterAgentOrchestrator:
                 )
                 self.context.record_execution(exec_rec)
                 if self.repo:
-                    await self.repo.record_execution(
+                    exec_model = await self.repo.record_execution(
                         task_id=self.task_id,
-                        code_version_id=None,
+                        code_version_id=self._latest_code_version_id,
                         attempt=self.context.current_attempt,
                         exit_code=obs.exit_code,
                         stdout=obs.stdout,
@@ -370,6 +394,7 @@ class MasterAgentOrchestrator:
                         oom_killed=obs.oom_killed,
                         timeout=obs.timeout,
                     )
+                    self._latest_execution_id = exec_model.id
 
                 await self._record_and_publish(
                     EventType.EXECUTION_FINISHED,
@@ -414,6 +439,8 @@ class MasterAgentOrchestrator:
 
                     if val_res.passed:
                         # SUCCESS: Both execution and task requirements satisfied!
+                        if self.context.recovery_memory is not None:
+                            self.context.recovery_memory.mark_latest_succeeded()
                         self._transition(TaskState.COMPLETED, reason="Task requirements validated successfully")
                         if self.repo:
                             await self.repo.update_task_state(
@@ -436,7 +463,22 @@ class MasterAgentOrchestrator:
                             traceback_clean="",
                         )
                         self.context.record_error(err_rec)
+                        if self.repo:
+                            err_model = await self.repo.record_error(
+                                task_id=self.task_id,
+                                execution_id=self._latest_execution_id,
+                                attempt=self.context.current_attempt,
+                                error_type=err_rec.error_type.value,
+                                error_message=err_rec.error_message,
+                                traceback_clean=err_rec.traceback_clean,
+                                failing_line=err_rec.failing_line,
+                            )
+                            self._latest_error_id = err_model.id
                         self._transition(TaskState.ANALYZING_FAILURE, reason="Task validation failed (False Success)")
+                        await self._record_and_publish(
+                            EventType.FAILURE_ANALYZED,
+                            {"error_type": err_rec.error_type.value, "error_message": err_rec.error_message},
+                        )
 
                 else:
                     # Non-zero exit code -> Standard Runtime Failure
@@ -449,15 +491,16 @@ class MasterAgentOrchestrator:
                     )
                     self.context.record_error(err_rec)
                     if self.repo:
-                        await self.repo.record_error(
+                        err_model = await self.repo.record_error(
                             task_id=self.task_id,
-                            execution_id=None,
+                            execution_id=self._latest_execution_id,
                             attempt=self.context.current_attempt,
                             error_type=err_rec.error_type.value,
                             error_message=err_rec.error_message,
                             traceback_clean=err_rec.traceback_clean,
                             failing_line=err_rec.failing_line,
                         )
+                        self._latest_error_id = err_model.id
 
                     self._transition(TaskState.ANALYZING_FAILURE, reason=f"Runtime error: {err_rec.error_type.value}")
                     await self._record_and_publish(
@@ -479,73 +522,40 @@ class MasterAgentOrchestrator:
                     await self._record_and_publish(EventType.TASK_FAILED, {"reason": "Max retries exceeded"})
                     break
 
-                if self.context.is_repeated_failure(threshold=settings.REPEATED_FAILURE_THRESHOLD):
-                    logger.warning(f"Task {self.task_id}: Repeated failure threshold hit. Triggering replanning.")
-                    self._transition(TaskState.REPLANNING, reason="Repeated failure threshold exceeded")
-                    # Replan subtasks
-                    self._transition(TaskState.PLANNING, reason="Re-synthesizing plan due to repeated failure")
-                    plan_out = await self.planner.plan(
-                        task_prompt=f"{self.prompt} (Note: previous approach repeatedly failed with {self.context.last_error_signature})",
-                        available_files=self.context.files_available,
-                    )
-                    self.context.plan = plan_out.model_dump()
-                    self._transition(TaskState.PLAN_READY, reason="Revised plan ready")
-                    self._transition(TaskState.GENERATING, reason="Generating new code for revised plan")
-                    code_payload = await self.coder.generate_code(
-                        task_prompt=self.prompt,
-                        plan=self.context.plan,
-                        available_files=self.context.files_available,
-                    )
-                    self.context.current_attempt += 1
-                    self.context.add_code_version(
-                        source_code=code_payload.code,
-                        entrypoint=code_payload.entrypoint,
-                        dependencies=code_payload.dependencies,
-                        agent="coding_agent",
-                        modification_reason="Re-generated code from revised plan",
-                    )
-                    continue
+                is_repeated = self.context.is_repeated_failure(threshold=settings.REPEATED_FAILURE_THRESHOLD)
 
-                # Standard targeted recovery
+                # Always run RecoveryAgent first so KV-cache memory, invariants, and avoid_strategies are updated
                 self._transition(TaskState.REPAIRING, reason="Delegating to Recovery Agent")
-                await self._record_and_publish(EventType.RECOVERY_STARTED, {}, AgentType.RECOVERY.value)
+                latest_err = self.context.get_latest_error()
+                await self._record_and_publish(
+                    EventType.RECOVERY_STARTED,
+                    {
+                        "error_type": latest_err.error_type.value if latest_err else ErrorType.UNKNOWN_ERROR.value,
+                        "repeated_failure": is_repeated,
+                    },
+                    AgentType.RECOVERY.value,
+                )
 
                 repair_decision = await self.recovery.diagnose_and_repair(self.context)
-                self.context.record_repair(RepairRecord(
-                    attempt=self.context.current_attempt,
-                    diagnosis=repair_decision.diagnosis,
-                    error_type=repair_decision.error_type,
-                    repair_strategy=repair_decision.repair_strategy,
-                    confidence=repair_decision.confidence,
-                    needs_replan=repair_decision.needs_replan,
-                ))
+                await self._record_and_publish_repair(repair_decision)
 
-                if repair_decision.needs_replan:
-                    self._transition(TaskState.REPLANNING, reason="Recovery Agent requested strategy replan")
-                    self._transition(TaskState.PLANNING, reason="Re-planning from recovery recommendation")
-                    plan_out = await self.planner.plan(
-                        task_prompt=self.prompt,
-                        available_files=self.context.files_available,
-                    )
-                    self.context.plan = plan_out.model_dump()
-                    self._transition(TaskState.PLAN_READY, reason="Revised plan ready")
-                    self._transition(TaskState.GENERATING, reason="Generating code for revised plan")
-                    code_payload = await self.coder.generate_code(
-                        task_prompt=self.prompt,
-                        plan=self.context.plan,
-                        available_files=self.context.files_available,
-                    )
-                    self.context.current_attempt += 1
-                    self.context.add_code_version(
-                        source_code=code_payload.code,
-                        entrypoint=code_payload.entrypoint,
-                        dependencies=code_payload.dependencies,
-                        agent="coding_agent",
-                        modification_reason="Code re-generated following strategy replan",
+                if repair_decision.needs_replan or is_repeated:
+                    if is_repeated:
+                        logger.warning(f"Task {self.task_id}: Repeated failure threshold hit. Triggering replanning with Recovery notes.")
+                    latest_code = self.context.get_latest_code()
+                    await self._handle_replan(
+                        reason=(
+                            "Repeated failure threshold exceeded"
+                            if is_repeated and not repair_decision.needs_replan
+                            else "Recovery Agent requested strategy replan"
+                        ),
+                        note=repair_decision.format_for_next_agent(
+                            failing_code=latest_code.source_code if latest_code else ""
+                        ),
                     )
                     continue
 
-                self._stage_repair(repair_decision)
+                await self._stage_repair(repair_decision)
 
         except Exception as e:
             logger.error(f"Unexpected Master Agent orchestration exception: {e}", exc_info=True)
@@ -577,20 +587,176 @@ class MasterAgentOrchestrator:
 
         return self.context.to_summary_dict()
 
-    def _stage_repair(self, repair_decision):
-        """Increments attempt and registers repaired code version."""
+    async def _record_and_publish_repair(self, repair_decision):
+        """Records validated error diagnosis and targeted recovery path in context, DB, and EventBus."""
+        path_summary = repair_decision.summarize_path()
+        self.context.record_repair(RepairRecord(
+            attempt=self.context.current_attempt,
+            diagnosis=repair_decision.diagnosis,
+            error_type=repair_decision.error_type,
+            repair_strategy=repair_decision.repair_strategy,
+            confidence=repair_decision.confidence,
+            needs_replan=repair_decision.needs_replan,
+            patch_summary=path_summary,
+        ))
+        if self.repo:
+            await self.repo.record_repair(
+                task_id=self.task_id,
+                error_id=self._latest_error_id,
+                attempt=self.context.current_attempt,
+                diagnosis=repair_decision.diagnosis,
+                repair_strategy=repair_decision.repair_strategy,
+                patch_summary=path_summary,
+                confidence=repair_decision.confidence,
+                needs_replan=repair_decision.needs_replan,
+            )
+        await self._record_and_publish(
+            EventType.REPAIR_PRODUCED,
+            {
+                "error_validated": repair_decision.error_validated,
+                "validation_evidence": repair_decision.validation_evidence,
+                "error_type": repair_decision.error_type.value,
+                "diagnosis": repair_decision.diagnosis,
+                "repair_strategy": repair_decision.repair_strategy,
+                "strategy_tag": repair_decision.strategy_tag,
+                "target_agent": repair_decision.target_agent,
+                "recovery_path": [step.model_dump() for step in repair_decision.recovery_path],
+                "avoid_strategies": repair_decision.avoid_strategies,
+                "expected_verification": repair_decision.expected_verification,
+                "transition_type": repair_decision.transition_type,
+                "strategy_relation": repair_decision.strategy_relation,
+                "relation_evidence": repair_decision.relation_evidence,
+                "preserved_invariants": repair_decision.preserved_invariants,
+                "memory_summary": repair_decision.memory_summary,
+                "patch_summary": path_summary,
+                "confidence": repair_decision.confidence,
+                "needs_replan": repair_decision.needs_replan,
+                "fallback_applied": repair_decision.fallback_applied,
+            },
+            AgentType.RECOVERY.value,
+        )
+
+    async def _handle_replan(self, reason: str, note: str):
+        """Re-plans and regenerates code when repeated failure or RecoveryAgent triggers replanning."""
+        self._transition(TaskState.REPLANNING, reason=reason)
+        self._transition(TaskState.PLANNING, reason="Re-synthesizing plan from recovery feedback")
+        plan_out = await self.planner.plan(
+            task_prompt=f"{self.prompt} ({note})",
+            available_files=self.context.files_available,
+        )
+        self.context.plan = plan_out.model_dump()
+        if self.repo:
+            await self.repo.record_plan(
+                task_id=self.task_id,
+                goal=plan_out.goal,
+                subtasks=[s.model_dump() for s in plan_out.subtasks],
+                dependencies=plan_out.dependencies,
+                expected_outputs=[o.model_dump() for o in plan_out.expected_outputs],
+                validation_requirements=plan_out.validation_requirements,
+                constraints=plan_out.constraints,
+                raw_plan=self.context.plan,
+            )
+        self._transition(TaskState.PLAN_READY, reason="Revised plan ready")
+        await self._record_and_publish(
+            EventType.PLAN_GENERATED,
+            {"plan": self.context.plan, "replanned": True},
+            AgentType.PLANNER.value,
+        )
+        self._transition(TaskState.GENERATING, reason="Generating code for revised plan")
+        code_payload = await self.coder.generate_code(
+            task_prompt=self.prompt,
+            plan=self.context.plan,
+            available_files=self.context.files_available,
+            context_notes=note,
+        )
         self.context.current_attempt += 1
-        # Use the current code version's entrypoint — don't assume main.py
+        cv = self.context.add_code_version(
+            source_code=code_payload.code,
+            entrypoint=code_payload.entrypoint,
+            dependencies=code_payload.dependencies,
+            agent="coding_agent",
+            modification_reason=f"Re-generated code from revised plan ({reason})",
+        )
+        if self.repo:
+            cv_model = await self.repo.record_code_version(
+                task_id=self.task_id,
+                version=cv.version,
+                version_tag=cv.version_tag,
+                source_code=cv.source_code,
+                entrypoint=cv.entrypoint,
+                dependencies=cv.dependencies,
+                agent_name=cv.agent,
+                parent_version=cv.parent_version,
+                modification_reason=cv.modification_reason,
+                diff_from_parent=cv.diff_from_parent,
+            )
+            self._latest_code_version_id = cv_model.id
+        await self._record_and_publish(
+            EventType.CODE_GENERATED,
+            {"version": cv.version_tag, "entrypoint": cv.entrypoint, "replanned": True},
+            AgentType.CODING.value,
+        )
+
+    async def _stage_repair(self, repair_decision):
+        """
+        Hands the Recovery Agent's targeted fix plan to the Coding Agent to generate
+        the corrected code for the next retry attempt.
+        """
         current_code = self.context.get_latest_code()
         current_entrypoint = current_code.entrypoint if current_code else "main.py"
-        new_cv = self.context.add_code_version(
-            source_code=repair_decision.modified_code,
-            entrypoint=current_entrypoint,
-            dependencies=repair_decision.dependencies,
-            agent="recovery_agent",
-            modification_reason=f"Repair {repair_decision.error_type.value}: {repair_decision.repair_strategy}",
-        )
+        next_attempt = self.context.current_attempt + 1
+
         self._transition(
             TaskState.RETRYING,
-            reason=f"Staging attempt_{new_cv.version} with repaired code",
+            reason=f"Delegating recovery path to Coding Agent for attempt_{next_attempt}",
+        )
+
+        fix_instructions = repair_decision.format_for_next_agent(
+            failing_code=current_code.source_code if current_code else ""
+        )
+        code_payload = await self.coder.generate_code(
+            task_prompt=self.prompt,
+            plan=self.context.plan,
+            available_files=self.context.files_available,
+            context_notes=fix_instructions,
+        )
+
+        self.context.current_attempt = next_attempt
+        new_cv = self.context.add_code_version(
+            source_code=code_payload.code,
+            entrypoint=code_payload.entrypoint or current_entrypoint,
+            dependencies=code_payload.dependencies or (current_code.dependencies if current_code else []),
+            agent="coding_agent",
+            modification_reason=(
+                f"Applied Recovery Path ({repair_decision.error_type.value}): {repair_decision.repair_strategy}"
+            ),
+        )
+        if self.repo:
+            cv_model = await self.repo.record_code_version(
+                task_id=self.task_id,
+                version=new_cv.version,
+                version_tag=new_cv.version_tag,
+                source_code=new_cv.source_code,
+                entrypoint=new_cv.entrypoint,
+                dependencies=new_cv.dependencies,
+                agent_name=new_cv.agent,
+                parent_version=new_cv.parent_version,
+                modification_reason=new_cv.modification_reason,
+                diff_from_parent=new_cv.diff_from_parent,
+            )
+            self._latest_code_version_id = cv_model.id
+        await self._record_and_publish(
+            EventType.RETRY_STAGED,
+            {
+                "version": new_cv.version_tag,
+                "reason": new_cv.modification_reason,
+                "target_agent": repair_decision.target_agent,
+                "recovery_path_summary": repair_decision.summarize_path(),
+            },
+            AgentType.CODING.value,
+        )
+        await self._record_and_publish(
+            EventType.CODE_GENERATED,
+            {"version": new_cv.version_tag, "entrypoint": new_cv.entrypoint, "agent": "coding_agent"},
+            AgentType.CODING.value,
         )

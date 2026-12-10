@@ -67,45 +67,65 @@ class MockLLMProvider(BaseLLMProvider):
             }
             return LLMResponse(content=json.dumps(plan), structured=plan, model=self.model_name)
 
-        # 2. RECOVERY AGENT REQUEST (Diagnosis and Repair)
-        elif "recovery" in system_lower or "debugging" in system_lower:
+        # 2. RECOVERY AGENT REQUEST (Error Validation & Targeted Fix Plan — no code editing)
+        elif "recovery" in system_lower or "debugging" in system_lower or "diagnostics" in system_lower:
             error_type = "UNKNOWN_ERROR"
             diagnosis = "Identified execution failure from stack trace."
             strategy = "Correct failing operation."
-            
+            recovery_path = []
+
             if "keyerror" in prompt_lower or "key_error" in prompt_lower:
                 error_type = "KEY_ERROR"
-                diagnosis = "DataFrame KeyError: Code attempted to access a column name that does not match the CSV header casing."
-                strategy = "Normalize dataframe column names to lowercase and access columns safely."
-                repaired_code = self._get_repaired_sales_code()
+                diagnosis = "Validated DataFrame KeyError: Code attempted to access a column name that does not match the CSV header casing."
+                strategy = "Normalize dataframe column names to lowercase and resolve target columns dynamically."
+                recovery_path = [
+                    {"step": 1, "action": "Normalize df.columns to lowercase stripped strings.", "target": "df.columns"},
+                    {"step": 2, "action": "Resolve revenue and date columns dynamically instead of hardcoded names.", "target": "revenue/date lookup"},
+                    {"step": 3, "action": "Generate and save sales_chart.png deliverable.", "target": "sales_chart.png"},
+                ]
             elif "syntaxerror" in prompt_lower or "syntax_error" in prompt_lower:
                 error_type = "SYNTAX_ERROR"
-                diagnosis = "SyntaxError: Missing closing parenthesis or malformed statement."
-                strategy = "Fix syntax error and validate AST before returning."
-                repaired_code = self._get_repaired_sales_code()
+                diagnosis = "Validated SyntaxError: Missing closing parenthesis or malformed statement."
+                strategy = "Fix syntax error at reported line and verify valid Python AST."
+                recovery_path = [
+                    {"step": 1, "action": "Close unclosed parenthesis/statement at failing line.", "target": "syntax line"},
+                    {"step": 2, "action": "Ensure analysis completes and saves sales_chart.png.", "target": "sales_chart.png"},
+                ]
             elif "timeout" in prompt_lower:
                 error_type = "TIMEOUT"
-                diagnosis = "Execution timed out: Inefficient algorithm or sleep loop detected."
-                strategy = "Replace loop with vectorized operations to complete within sandbox timeout limits."
-                repaired_code = self._get_repaired_sales_code()
-            elif "false_success" in prompt_lower or "missing expected file" in prompt_lower:
+                diagnosis = "Validated Timeout: Inefficient algorithm or infinite loop detected."
+                strategy = "Remove blocking loop and use vectorized Pandas/NumPy operations within timeout limit."
+                recovery_path = [
+                    {"step": 1, "action": "Remove infinite while True / time.sleep loop.", "target": "loop construct"},
+                    {"step": 2, "action": "Use vectorized Pandas aggregation and save sales_chart.png.", "target": "sales_chart.png"},
+                ]
+            elif "false_success" in prompt_lower or "missing expected file" in prompt_lower or "output_error" in prompt_lower:
                 error_type = "OUTPUT_ERROR"
-                diagnosis = "Semantic Task Failure: Program exited with code 0 but failed to generate the required sales_chart.png artifact."
-                strategy = "Add explicit plt.savefig('sales_chart.png', bbox_inches='tight') to write the required output."
-                repaired_code = self._get_repaired_sales_code()
+                diagnosis = "Validated False Success: Program exited with code 0 but failed to generate sales_chart.png."
+                strategy = "Add explicit plt.savefig('sales_chart.png', bbox_inches='tight') and print numerical summary."
+                recovery_path = [
+                    {"step": 1, "action": "Configure Matplotlib Agg backend and render bar chart.", "target": "plt"},
+                    {"step": 2, "action": "Save chart explicitly to sales_chart.png and close figure.", "target": "sales_chart.png"},
+                ]
             else:
                 error_type = "LOGIC_ERROR"
-                diagnosis = "Runtime error encountered during data processing."
-                strategy = "Add robust exception handling, ensure files exist before opening, and write required outputs."
-                repaired_code = self._get_repaired_sales_code()
+                diagnosis = "Validated runtime failure during data processing."
+                strategy = "Add defensive checks, ensure input files exist, and write required outputs."
+                recovery_path = [
+                    {"step": 1, "action": "Add defensive file and data checks.", "target": "input loading"},
+                    {"step": 2, "action": "Generate and save sales_chart.png.", "target": "sales_chart.png"},
+                ]
 
             repair_payload = {
+                "error_validated": True,
                 "diagnosis": diagnosis,
                 "error_type": error_type,
+                "root_cause": diagnosis,
                 "repair_strategy": strategy,
-                "modified_code": repaired_code,
+                "recovery_path": recovery_path,
+                "next_agent_instructions": f"Apply the targeted fix plan for {error_type} and produce sales_chart.png.",
                 "confidence": 0.95,
-                "needs_replan": False
+                "needs_replan": False,
             }
             return LLMResponse(content=json.dumps(repair_payload), structured=repair_payload, model=self.model_name)
 
@@ -126,7 +146,9 @@ class MockLLMProvider(BaseLLMProvider):
 
         # 4. CODING AGENT REQUEST (Generate Code)
         else:
-            if "inject_key_error" in prompt_lower:
+            if "recovery_fix_plan" in prompt_lower:
+                code = self._get_repaired_sales_code()
+            elif "inject_key_error" in prompt_lower:
                 code = self._get_key_error_code()
             elif "inject_syntax_error" in prompt_lower:
                 code = self._get_syntax_error_code()

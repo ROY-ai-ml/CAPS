@@ -2,6 +2,7 @@
 import asyncio
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,8 +21,27 @@ class DockerSandboxRunner:
 
     @staticmethod
     def is_docker_available() -> bool:
-        """Checks if Docker CLI executable is accessible."""
-        return shutil.which("docker") is not None
+        """Checks if Docker CLI, running daemon, and sandbox image are accessible."""
+        if shutil.which("docker") is None:
+            return False
+        try:
+            info_res = subprocess.run(
+                ["docker", "info"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            if info_res.returncode != 0:
+                return False
+            img_res = subprocess.run(
+                ["docker", "image", "inspect", settings.DOCKER_IMAGE],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+            return img_res.returncode == 0
+        except Exception:
+            return False
 
     async def execute(
         self,
