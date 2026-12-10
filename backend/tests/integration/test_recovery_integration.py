@@ -64,6 +64,8 @@ async def test_recovery_db_persistence_and_coding_agent_applies_fix_plan():
         assert summary["recovery_cache_summary"] is not None
         assert summary["recovery_cache_summary"]["entries_count"] == 1
         assert summary["recovery_cache_summary"]["entries"][0]["outcome"] == "succeeded"
+        assert summary["recovery_cache_summary"]["entries"][0]["diff_summary"] != "Pending next code generation."
+        assert "lines:" in summary["recovery_cache_summary"]["entries"][0]["diff_summary"]
 
         emitted_events = []
         while not queue.empty():
