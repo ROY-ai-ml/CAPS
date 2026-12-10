@@ -304,10 +304,12 @@ class RecoveryKVCache:
             f"No causal overlap detected with Attempt {prev_entry.attempt}'s edit; treating as independent new error."
         ]
 
-    def mark_latest_succeeded(self):
-        """Marks the most recent recovery entry as succeeded once validation passes."""
+    def mark_latest_succeeded(self, response_diff_from_parent: Optional[str] = None):
+        """Marks the most recent recovery entry as succeeded and attaches the winning code diff."""
         if self.attempt_order:
             last_entry = self.kv_store[self.attempt_order[-1]]
+            if response_diff_from_parent is not None:
+                last_entry.diff_summary = _summarize_diff(response_diff_from_parent)
             last_entry.outcome = "succeeded"
             self._rebuild_rolling_summary()
 

@@ -440,7 +440,10 @@ class MasterAgentOrchestrator:
                     if val_res.passed:
                         # SUCCESS: Both execution and task requirements satisfied!
                         if self.context.recovery_memory is not None:
-                            self.context.recovery_memory.mark_latest_succeeded()
+                            latest_cv = self.context.get_latest_code()
+                            self.context.recovery_memory.mark_latest_succeeded(
+                                response_diff_from_parent=latest_cv.diff_from_parent if latest_cv else None
+                            )
                         self._transition(TaskState.COMPLETED, reason="Task requirements validated successfully")
                         if self.repo:
                             await self.repo.update_task_state(
